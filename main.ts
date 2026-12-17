@@ -1,4 +1,3 @@
-// Nested JSON -> dotted CSV. CJS + lean shape-walk; see README.
 const fs=require('fs');
 const inDir=process.env.MAKEFUN_INPUT_DIR||'/input',outDir=process.env.MAKEFUN_OUTPUT_DIR||'/output';
 let name='';for(const n of fs.readdirSync(inDir))if(n.endsWith('.in')){if(name)throw new Error('multiple .in');name=n}
@@ -13,7 +12,7 @@ const special=/[",\n\r]/,bad=/["\\\u0000-\u001f\ud800-\udfff]/;
 function field(v){
  if(v===null)return'';
  const t=typeof v;
- if(t==='string')return special.test(v)?'"'+v.replaceAll('"','""')+'"':v;
+ if(t==='string')return esc(v);
  if(t==='number')return''+v;
  if(t==='boolean')return v?'true':'false';
  const len=v.length;if(!len)return'[]';
@@ -27,24 +26,26 @@ function field(v){
  const s=JSON.stringify(v);
  return special.test(s)?'"'+s.replaceAll('"','""')+'"':s;
 }
-const esc=s=>special.test(s)?'"'+s.replaceAll('"','""')+'"':s;
-// Shape walk fast path (homogeneous rows), no codegen.
+const esc=s=>{if(s.length<=32){for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);
+  if(c===44||c===34||c===10||c===13)return'"'+s.replaceAll('"','""')+'"'}return s}
+ return special.test(s)?'"'+s.replaceAll('"','""')+'"':s};
 const first=data[0];
 if(first!==null&&typeof first==='object'&&!Array.isArray(first)){
  try{
   const paths=[],leaves=[];
   const build=(obj,pre,depth)=>{
-   if(depth>100)throw 0;
+   if(depth>4000)throw 0;
    const keys=Object.keys(obj),kids=new Array(keys.length);
    for(let i=0;i<keys.length;i++){
     const v=obj[keys[i]],p=pre?pre+'.'+keys[i]:keys[i];
     if(v!==null&&typeof v==='object'&&!Array.isArray(v))kids[i]=build(v,p,depth+1);
-    else{const leaf={pos:0,t:v===null?'null':typeof v};kids[i]=leaf;paths.push(p);leaves.push(leaf)}
+    else{const leaf={pos:0,t:v===null?0:typeof v==='number'?1:typeof v==='string'?2:typeof v==='boolean'?3:0};
+     kids[i]=leaf;paths.push(p);leaves.push(leaf)}
    }
-   return{keys,kids};
+   return{keys,kids,n:keys.length};
   };
   const root=build(first,'',0);
-  if(paths.length&&paths.length<=1024){
+  if(paths.length&&paths.length<=8192){
    const order=paths.map((p,i)=>i).sort((a,b)=>paths[a]<paths[b]?-1:1);
    for(let i=1;i<order.length;i++)if(paths[order[i]]===paths[order[i-1]])throw 0;
    order.forEach((li,pos)=>leaves[li].pos=pos);
@@ -53,15 +54,16 @@ if(first!==null&&typeof first==='object'&&!Array.isArray(first)){
    let ok=true;
    const walk=(node,obj)=>{
     if(obj===null||typeof obj!=='object'||Array.isArray(obj))return false;
-    let n=0;for(const k in obj)n++;
-    if(n!==node.keys.length)return false;
-    for(let i=0;i<node.keys.length;i++){
-     const v=obj[node.keys[i]],kid=node.kids[i];
+    let c=0;for(const k in obj)c++;
+    if(c!==node.n)return false;
+    const keys=node.keys,kids=node.kids;
+    for(let i=0;i<keys.length;i++){
+     const v=obj[keys[i]],kid=kids[i];
      if(kid.keys){if(!walk(kid,v))return false}
      else{
       if(v===undefined||(v!==null&&typeof v==='object'&&!Array.isArray(v)))return false;
       const t=kid.t;
-      cells[kid.pos]=t==='number'&&typeof v==='number'?''+v:t==='string'&&typeof v==='string'?esc(v):t==='boolean'&&(v===true||v===false)?(v?'true':'false'):field(v);
+      cells[kid.pos]=t===1&&typeof v==='number'?''+v:t===2&&typeof v==='string'?esc(v):t===3&&(v===true||v===false)?(v?'true':'false'):field(v);
      }
     }
     return true;
@@ -74,11 +76,11 @@ if(first!==null&&typeof first==='object'&&!Array.isArray(first)){
   }
  }catch(e){if(e!==0&&!(e instanceof RangeError))throw e}
 }
-// General path: iterative flatten, two passes, no row storage.
-const colIdx=new Map(),cols=[];
-const stackO=[],stackP=[];
+const cols=[],colIdx=new Map();
+const root={m:new Map(),col:-1,path:''};
+const stackO=[],stackN=[];
+let lines,cells,remap;
 for(let pass=0;pass<2;pass++){
- var lines,cells,remap;
  if(pass===1){
   const order=cols.map((c,i)=>i).sort((a,b)=>cols[a]<cols[b]?-1:1);
   remap=new Array(cols.length);order.forEach((v,i)=>remap[v]=i);
@@ -89,14 +91,25 @@ for(let pass=0;pass<2;pass++){
   const row=data[r];
   if(pass===1)cells.fill('');
   if(row!==null&&typeof row==='object'&&!Array.isArray(row)){
-   stackO.push(row);stackP.push('');
+   stackO.push(row);stackN.push(root);
    while(stackO.length){
-    const obj=stackO.pop(),pre=stackP.pop();
+    const obj=stackO.pop(),node=stackN.pop();
     for(const k in obj){
-     const v=obj[k],p=pre?pre+'.'+k:k;
-     if(v!==null&&typeof v==='object'&&!Array.isArray(v)){stackO.push(v);stackP.push(p)}
-     else if(pass===0){if(!colIdx.has(p)){colIdx.set(p,cols.length);cols.push(p)}}
-     else cells[remap[colIdx.get(p)]]=field(v);
+     let child=node.m.get(k);
+     if(child===undefined){
+      child={m:new Map(),col:-1,path:node.path?node.path+'.'+k:k};
+      node.m.set(k,child);
+     }
+     const v=obj[k];
+     if(v!==null&&typeof v==='object'&&!Array.isArray(v)){stackO.push(v);stackN.push(child)}
+     else if(pass===0){
+      if(child.col<0){
+       let col=colIdx.get(child.path);
+       if(col===undefined){col=cols.length;colIdx.set(child.path,col);cols.push(child.path)}
+       child.col=col;
+      }
+     }
+     else cells[remap[child.col]]=field(v);
     }
    }
   }
